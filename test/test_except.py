@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 
-from pytest import raises
+from pytest import raises, mark
 from msgpack import packb, unpackb, Unpacker, ExtType, FormatError, StackError, OutOfData
+from msgpack import fallback
 
 import datetime
 import sys
@@ -9,6 +10,12 @@ import sys
 
 class DummyException(Exception):
     pass
+
+
+# Guards that only the C extension's resumable parser context needs.
+c_extension_only = mark.skipif(
+    Unpacker is fallback.Unpacker, reason="C extension Unpacker parser-state guard"
+)
 
 
 def test_raise_on_find_unsupported_value():
@@ -123,3 +130,172 @@ def test_unpacker_state_cleared_after_format_error():
     up.read_bytes(1)  # drop the offending byte
     # the abandoned map must not be resumed by the next object
     assert up.unpack() is None
+
+
+def test_strict_map_key_rejection_releases_key_and_value():
+    # A key rejected by strict_map_key must not leak the decoded value (nor
+    # the key) on every failed parse, for unpackb() and the streaming Unpacker.
+    key = object()
+    value = object()
+
+    def ext_hook(code, data):
+        return key if code == 1 else value
+
+    packed = packb({ExtType(1, b"k"): ExtType(2, b"v")})
+    keycnt = sys.getrefcount(key)
+    valuecnt = sys.getrefcount(value)
+    for _ in range(3):
+        raised = 0
+        try:
+            unpackb(packed, ext_hook=ext_hook)  # default: strict_map_key=True
+        except ValueError:
+            raised += 1
+        up = Unpacker(ext_hook=ext_hook)
+        up.feed(packed)
+        try:
+            up.unpack()
+        except ValueError:
+            raised += 1
+        assert raised == 2
+    del up
+    assert sys.getrefcount(key) == keycnt
+    assert sys.getrefcount(value) == valuecnt
+
+
+def test_unhashable_map_key_releases_key_and_value():
+    class Unhashable:
+        __hash__ = None
+
+    key = Unhashable()
+    value = object()
+
+    def ext_hook(code, data):
+        return key if code == 1 else value
+
+    packed = packb({ExtType(1, b"k"): ExtType(2, b"v")})
+    keycnt = sys.getrefcount(key)
+    valuecnt = sys.getrefcount(value)
+    for _ in range(3):
+        raised = 0
+        try:
+            unpackb(packed, ext_hook=ext_hook, strict_map_key=False)
+        except TypeError:
+            raised += 1
+        up = Unpacker(ext_hook=ext_hook, strict_map_key=False)
+        up.feed(packed)
+        try:
+            up.unpack()
+        except TypeError:
+            raised += 1
+        assert raised == 2
+    del up
+    assert sys.getrefcount(key) == keycnt
+    assert sys.getrefcount(value) == valuecnt
+
+
+def test_hook_failure_releases_empty_container():
+    seen = []
+
+    def hook(obj):
+        seen.append(obj)
+        raise DummyException
+
+    for packed, kwargs in (
+        (b"\x90", {"list_hook": hook}),  # []
+        (b"\x80", {"object_hook": hook}),  # {}
+        (b"\x80", {"object_pairs_hook": hook}),  # {}
+    ):
+        raised = 0
+        try:
+            unpackb(packed, **kwargs)
+        except DummyException:
+            raised += 1
+        up = Unpacker(**kwargs)
+        up.feed(packed)
+        try:
+            up.unpack()
+        except DummyException:
+            raised += 1
+        assert raised == 2
+    del up
+
+    control = [[]]
+    assert len(seen) == 6
+    for i in range(len(seen)):
+        # only `seen` may still refer to the container handed to the hook
+        assert sys.getrefcount(seen[i]) == sys.getrefcount(control[0])
+
+
+def test_unpacker_skip_does_not_release_stale_stack_objects():
+    up = Unpacker()
+    up.feed(packb([[1]]))
+    res = up.unpack()
+    inner = res[0]
+    basecnt = sys.getrefcount(inner)
+    # skip() reuses the stack slots the nested arrays above were built in;
+    # failing there must not release objects that now belong to the caller.
+    up.feed(b"\x91\x91\xc1")
+    with raises(FormatError):
+        up.skip()
+    assert sys.getrefcount(inner) == basecnt
+    assert res == [[1]]
+
+
+@c_extension_only
+def test_unpacker_cannot_switch_methods_while_incomplete():
+    up = Unpacker()
+    up.feed(b"\x91\x91")  # [[ ...
+    with raises(OutOfData):
+        up.unpack()
+    up.feed(b"\x01")
+    with raises(ValueError):
+        up.skip()
+    with raises(ValueError):
+        up.read_array_header()
+    with raises(ValueError):
+        up.read_bytes(1)
+    # resuming with the same method still works
+    assert up.unpack() == [[1]]
+
+    up = Unpacker()
+    up.feed(b"\x91\x91")
+    with raises(OutOfData):
+        up.skip()
+    up.feed(b"\x01")
+    with raises(ValueError):
+        up.unpack()
+    with raises(ValueError):
+        next(up)
+    assert up.skip() is None
+
+    # Once an object is complete, any method may be used again.
+    up.feed(b"\x92\x01\x02")
+    assert up.read_array_header() == 2
+    assert up.read_bytes(1) == b"\x01"
+    assert up.unpack() == 2
+
+
+@c_extension_only
+def test_unpacker_rejects_reentrant_calls_from_hooks():
+    def make(action):
+        def hook(obj):
+            action(up)
+            return obj
+
+        up = Unpacker(object_hook=hook)
+        up.feed(packb([{}, 1]))
+        return up
+
+    for action, msg in (
+        (lambda up: up.unpack(), "recursively"),
+        (lambda up: up.skip(), "recursively"),
+        (lambda up: next(up), "recursively"),
+        (lambda up: up.read_bytes(1), "read_bytes"),
+        (lambda up: up.__init__(), "__init__"),
+    ):
+        up = make(action)
+        with raises(RuntimeError, match=msg):
+            up.unpack()
+        # the failed array was dropped; the Unpacker is usable again
+        assert up.read_bytes(1) == b"\x80"  # the map whose hook failed
+        assert up.unpack() == 1
