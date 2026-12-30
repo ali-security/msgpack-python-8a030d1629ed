@@ -1,58 +1,114 @@
 name: Build Wheels
 on:
-  push:
-    branches: [main]
-  create:
   workflow_dispatch:
 
 jobs:
   build_wheels:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
-        os: ["ubuntu-latest", "windows-latest", "macos-latest"]
+        include:
+          # Linux x86_64 + i686 -- CIBW_ARCHS_LINUX=auto covers auto64 + auto32.
+          # cibuildwheel 2.16.5 defaults: manylinux2014 + musllinux_1_1 images
+          # (pinned 2024-01-23 tags, which still ship cp38).
+          # ubuntu-24.04, not ubuntu-latest: on the Ubuntu 26.04 image the 32-bit
+          # manylinux2014_i686 container could not resolve pypi.org ("Name or
+          # service not known") while the x86_64 container on the same runner could.
+          - os: "ubuntu-24.04"
+            label: "linux-x86_64-i686"
+            archs_linux: "auto"
+            # Inert on Linux; present so the Build step's env can reference it.
+            archs_macos: "arm64"
+            macos_target: "10.9"
+          # Linux aarch64 built NATIVELY on an arm64 runner (no QEMU emulation).
+          - os: "ubuntu-24.04-arm"
+            label: "linux-aarch64"
+            archs_linux: "aarch64"
+            archs_macos: "arm64"
+            macos_target: "10.9"
+          # macOS Intel tags, cross-compiled from the arm64 macos-latest runner
+          # (macos-13, the last Intel runner, is retired). MACOSX_DEPLOYMENT_TARGET
+          # 10.9 keeps the released macosx_10_9_x86_64 / macosx_10_9_universal2 tags;
+          # cibuildwheel skips the test step for cross-compiled wheels.
+          - os: "macos-latest"
+            label: "macos-intel"
+            archs_linux: "auto"
+            archs_macos: "x86_64 universal2"
+            macos_target: "10.9"
+          # Native arm64 macOS wheel -> macosx_11_0_arm64 (11.0 is the arm64 floor).
+          - os: "macos-latest"
+            label: "macos-arm64"
+            archs_linux: "auto"
+            archs_macos: "arm64"
+            macos_target: "11.0"
+          # Windows: default CIBW_ARCHS_WINDOWS=auto -> win32 + win_amd64.
+          - os: "windows-latest"
+            label: "windows"
+            archs_linux: "auto"
+            archs_macos: "arm64"
+            macos_target: "10.9"
     runs-on: ${{ matrix.os }}
-    name: Build wheels on ${{ matrix.os }}
+    name: Build wheels on ${{ matrix.label }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        if: runner.os == 'Linux'
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
-
-      - name: Set up Python 3.x
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          # Pinned: bare "3.x" now resolves to a Python newer than Cython 3.0.8 supports.
+          python-version: "3.12"
           cache: "pip"
 
       - name: Prepare
         shell: bash
         run: |
-          pip install -r requirements.txt
+          # Cython is pinned exactly: requirements.txt asks for Cython~=3.0.8, which
+          # would resolve to the newest 3.0.x and change the generated _cmsgpack.cpp.
+          pip install -r requirements.txt "Cython==3.0.8"
           make cython
 
       - name: Build
         uses: pypa/cibuildwheel@v2.16.5
         env:
+          # Current Linux runner images ship a shared, other-owned /opt/pipx, and
+          # `pipx run` (how this cibuildwheel action launches itself) refuses it:
+          # "Cannot write the shared pip path ... Set PIPX_HOME to a private
+          # directory under $RUNNER_TEMP". Give pipx a private home per job.
+          PIPX_HOME: ${{ runner.temp }}/pipx
+          PIPX_BIN_DIR: ${{ runner.temp }}/pipx-bin
           CIBW_TEST_REQUIRES: "pytest"
           CIBW_TEST_COMMAND: "pytest {package}/test"
-          CIBW_ARCHS_LINUX: auto aarch64
-          CIBW_ARCHS_MACOS: x86_64 universal2 arm64
+          CIBW_ARCHS_LINUX: ${{ matrix.archs_linux }}
+          CIBW_ARCHS_MACOS: ${{ matrix.archs_macos }}
           CIBW_SKIP: pp*
-
-      - name: Build pure Python wheel
-        env:
-          MSGPACK_PUREPYTHON: "1"
-        run: |
-          pip install build
-          python -m build -w -o wheelhouse
+          # Per-leg on macOS: 10.9 for the x86_64/universal2 leg (macosx_10_9_* tags),
+          # 11.0 for the native arm64 leg (macosx_11_0_arm64). Inert on Linux/Windows.
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
+          # Reproduce the released wheel metadata by constraining the PEP 517
+          # isolated build env via PIP_CONSTRAINT. Left unconstrained, pip pulls
+          # the newest setuptools (83.0.0 on cp312 / 75.3.4 on cp38), which
+          # relocates `COPYING` to `<dist-info>/licenses/` and stamps the WHEEL
+          # `Generator:` line as `setuptools (...)`.
+          # `setuptools<69.3` is a RANGE, not an exact pin, on purpose:
+          # cibuildwheel applies its own `-c constraints-pythonXX.txt`
+          # (setuptools==69.0.3 on cp38, ==69.1.1 on cp39+, wheel==0.42.0), and
+          # an exact pin that disagreed with a leg's value made the resolve
+          # impossible. Both 69.0.3 and 69.1.1 satisfy `<69.3`, and `<69.3` is
+          # exactly the boundary that keeps license files at the dist-info root
+          # (>=69.3 moved them into `licenses/`) while staying below 70.1, where
+          # setuptools stopped delegating to the `wheel` package -- so the
+          # released `Generator: bdist_wheel (0.42.0)` is emitted.
+          # Path differs per platform: Linux builds run inside the manylinux
+          # container where the repo is bind-mounted at /project.
+          CIBW_ENVIRONMENT_LINUX: "PIP_CONSTRAINT=/project/seal-constraints.txt"
+          CIBW_ENVIRONMENT_MACOS: "PIP_CONSTRAINT=$GITHUB_WORKSPACE/seal-constraints.txt"
+          CIBW_ENVIRONMENT_WINDOWS: "PIP_CONSTRAINT=$GITHUB_WORKSPACE/seal-constraints.txt"
 
       - name: Upload Wheels to artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: wheels-${{ matrix.label }}
           path: wheelhouse

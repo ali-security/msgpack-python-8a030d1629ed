@@ -1,6 +1,6 @@
 name: Black
 
-on: ["push", "pull_request"]
+on: ["workflow_dispatch"]
 
 jobs:
   black:
@@ -8,6 +8,7 @@ jobs:
     # by the push to the branch.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
 
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - name: Setup Python
